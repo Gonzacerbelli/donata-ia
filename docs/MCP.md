@@ -42,7 +42,7 @@ de servidores MCP, en lugar de adivinar o de pedir que se le pegue el contenido.
 | **Implementación** | `backend/app/mcp_server.py` con **FastMCP** |
 | **Transporte** | `stdio` (el backend lo lanza como subproceso vía `langchain-mcp-adapters`) |
 | **Endpoint HTTP** | Ninguno: no se expone a la red, sólo al proceso del agente |
-| **Qué expone** | 16 herramientas de negocio en español que envuelven los **services** ya validados |
+| **Qué expone** | 14 herramientas de negocio en español que envuelven los **services** ya validados |
 
 **Rol en el producto.** Es la forma en que el agente CU07 obtiene sus *tools*: en vez de
 declarar funciones sueltas en el código del agente, el negocio se expone como un servidor MCP y
@@ -59,9 +59,7 @@ implementación.
 | `buscar_productos_semantico` | Búsqueda semántica de productos | `services/llm/vector_store` (Chroma) |
 | `consultar_producto` | Ficha de un producto | `services/products` |
 | `consultar_precios` | Precio minorista/mayorista resuelto | `services/products` |
-| `listar_clientes` | Lista/filtra clientes | `services/clients` |
-| `crear_cliente` | Alta de cliente | `services/clients` |
-| `listar_ventas` | Lista/filtra ventas | `services/sales` |
+| `listar_ventas` | Lista/filtra ventas (sin notas internas) | `services/sales` |
 | `consultar_saldo_cliente` | Saldo derivado de un cliente (deuda, facturado, cobrado) | `repositories/sales` + `repositories/clients` |
 | `listar_clientes_pendientes` | Clientes con órdenes sin entregar y saldo pendiente | `repositories/sales` + `repositories/clients` |
 | `crear_venta` | Crea una venta (ítems mixtos, precio dual) | `services/sales` |
@@ -74,6 +72,11 @@ implementación.
 > **Seguridad:** el agente **no** toca Mongo. Cada tool pasa por el service, que aplica las
 > mismas validaciones y reglas de negocio que la API (stock atómico, montos enteros, saldo
 > derivado). Es la materialización de la regla 3.4 de `AGENTS.md`.
+>
+> **Privacidad (modo cloud):** por ADR 0008, el MCP **no expone** `listar_clientes` ni
+> `crear_cliente`. El cliente se identifica por nombre y `notes` nunca se envía al modelo; las
+> tools de clientes sólo devuelven `nombre` y montos. Este catálogo de 14 tools corresponde a la
+> rama `cloud/main`; `main` conserva el catálogo anterior de 16.
 
 **Cómo se consume** (`backend/app/services/llm/agent.py`):
 

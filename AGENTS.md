@@ -92,18 +92,36 @@ Todo producto pertenece a **exactamente un** proveedor.
 - Borrar un proveedor con productos asociados → `409`.
 - No existe el caso "producto sin proveedor" ni siquiera como default.
 
-### 3.3 IA 100 % local
+### 3.3 IA local en `main` · IA cloud sin PII en `cloud/main`
 
-El asistente usa un **modelo local de 14B parámetros** (Ollama). No hay API de IA cloud.
+El proyecto tiene **dos modos de ejecución**, y el modo depende de la rama:
 
-- No agregar `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` ni similar.
+| Rama | Modo | Modelo | Datos al proveedor |
+|---|---|---|---|
+| `main` (pruebas locales, TP congelado) | **Local** | Ollama `qwen2.5:14b-instruct` | Ninguno: todo queda en la máquina |
+| `cloud/main` (productivo) | **Cloud** | Groq `openai/gpt-oss-120b` | Sólo nombre de cliente y montos; nunca contacto ni notas |
+
+El código es el mismo en ambas ramas: `LLM_PROVIDER=ollama|groq` selecciona el proveedor
+(ADR 0009). Los **embeddings y Chroma siguen locales** siempre (ADR 0003).
+
+**Modo local (`main`):**
+
 - `OLLAMA_BASE_URL` apunta a `localhost:11434` (o `host.docker.internal:11434` si el backend
   corre en Docker).
-- Modelo por defecto: `qwen2.5:14b-instruct` (buen seguimiento de instrucciones y tool-calling
-  en español). Alternativas aceptables: `qwen2.5:7b-instruct`, `llama3.1:8b`, `mistral:7b`.
-- `temperature` baja (0.1–0.2): los datos de negocio no admiten creativity.
-- **Si Ollama no está disponible, el sistema debe operar con normalidad** y el chat informar
-  que no está disponible. La IA es un accesorio, no un punto único de falla.
+- Modelo por defecto: `qwen2.5:14b-instruct`. Alternativas aceptables: `qwen2.5:7b-instruct`,
+  `llama3.1:8b`, `mistral:7b`.
+- `temperature` baja (0.1–0.2): los datos de negocio no admiten creatividad.
+- **Si Ollama no está disponible, el sistema opera con normalidad** y el chat informa que no
+  está disponible. La IA es un accesorio, no un punto único de falla.
+
+**Modo cloud (`cloud/main`):**
+
+- `LLM_PROVIDER=groq`, `OPENAI_MODEL=openai/gpt-oss-120b`, `OPENAI_BASE_URL` de Groq y la API key
+  **sólo** por `.env`.
+- **Cero PII de clientes al modelo** (ADR 0007/0008): sin `listar_clientes` ni `crear_cliente` en el
+  MCP; el cliente se identifica por nombre; `notes` se omite; la entrada y el historial se redactan
+  con `redact_pii`.
+- Si el proveedor no responde, el sistema opera con normalidad y el chat informa `503`.
 
 ### 3.4 El asistente no toca la base de datos — actúa por MCP
 
@@ -117,6 +135,9 @@ humana primero.
   (stock atómico, montos enteros, saldo derivado) que la API.
 - La recuperación de documentación (RAG) es local: **Chroma + embeddings HuggingFace**. Nunca
   una API cloud.
+- En `cloud/main` el MCP **no expone `listar_clientes` ni `crear_cliente`**: el cliente se
+  identifica sólo por nombre y `notes` nunca se envía al modelo (ADR 0008). El alta de clientes se
+  hace por la UI del módulo de clientes.
 - El servidor MCP es un **subproceso del backend**, no un servicio de red: no se expone a
   Internet ni a la red del compose.
 

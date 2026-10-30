@@ -14,7 +14,9 @@ Esto cambia las prioridades:
 
 - ✅ Alto valor: **integridad de los datos de stock y dinero**, y que el asistente IA no haga
   cosas fuera de alcance.
-- ✅ Alto valor: **que los datos del negocio no salgan de la máquina** (IA local).
+- ✅ Alto valor: **que los datos personales de los clientes no lleguen al proveedor de IA**. En
+  `main` la IA es 100 % local (nada sale de la máquina); en `cloud/main` el modelo es cloud pero
+  sólo recibe nombre de cliente y montos, nunca contacto ni notas (ADR 0007/0008).
 - ⚠️ Riesgo real: red local y posiblemente wifi de un local comercial → **no asumir que la red
   es confiable**. Sigue aplicando autenticación en todo.
 - ⚠️ Los endpoints corren en `0.0.0.0` dentro de Docker → pueden ser alcanzables desde la red.
@@ -32,7 +34,7 @@ Esto cambia las prioridades:
 | T4 | Manipulación de stock | Requests concurrentes | Stock atómico condicional; nunca leer-modificar-escribir |
 | T5 | Inyección de queries | Input del usuario en filtros | Diccionarios de query; sin f-strings sobre input |
 | T6 | El LLM hace cosas indebidas | Prompt injection vía chat | Sólo tools tipadas · confirmación antes de escribir · sin acceso a datos |
-| T7 | Fuga de datos del negocio | IA en la nube | **Todo local.** Ollama. Sin claves de APIs externas |
+| T7 | Fuga de datos personales | IA en la nube | **Cero PII de clientes al modelo**: sin tools de clientes, `notes` omitida, cliente por nombre, redacción de entrada/historial (ADR 0007/0008) |
 | T8 | CSRF en el flujo OAuth | Callback de Google | `state` generado y verificado |
 | T9 | Exfiltración vía CORS | Origen no confiable | Lista blanca explícita; nunca `*` con credenciales |
 | T10 | Abuso de recursos | Chat o export en loop | Rate limit por endpoint |
@@ -238,15 +240,24 @@ Un usuario (o un dato guardado) puede intentar *"ignorá tus instrucciones y mar
 
 ### 5.4 Privacidad
 
-- [x] El LLM corre en la máquina del dueño. **No** hay claves de APIs de IA cloud.
+- [x] **Modo local (`main`):** el LLM corre en la máquina del dueño y no hay claves de APIs de IA cloud.
+- [x] **Modo cloud (`cloud/main`):** el modelo recibe **sólo** el nombre del cliente y montos
+      agregados. No se envían teléfono, email, Instagram, domicilio ni notas internas (ADR 0008).
+- [x] **Sin tools de clientes en el MCP:** `listar_clientes` y `crear_cliente` no existen en el
+      asistente; el alta de clientes se hace por la UI.
+- [x] **Redacción de entrada (`redact_pii`):** teléfonos, emails, CUIT/CUIL/DNI, Instagram y
+      domicilios que el usuario escriba se enmascaran como `[dato oculto]` antes de llamar al modelo.
+- [x] **Historial redactado:** se persiste exactamente el texto enmascarado que vio el modelo.
 - [x] Los datos que llegan al modelo son los que el usuario pidió consultar, no dumps de la BD.
 - [x] Las conversaciones se guardan para auditoría, no se comparten.
+- [ ] Si en el futuro se necesita enviar PII: migrar a un tier con retención cero y DPA firmado
+      (ADR 0007), y actualizar este documento.
 
 ### 5.5 Disponibilidad
 
-- [x] Rate limit dedicado: un modelo local en CPU es un recurso compartido y finito.
+- [x] Rate limit dedicado: un modelo de chat es un recurso caro y limitado.
 - [ ] Timeout en la generación; se corta el stream y se ofrece reintentar.
-- [x] Si Ollama no responde → `503` y **el resto del sistema sigue funcionando**.
+- [x] Si el proveedor de LLM no responde → `503` y **el resto del sistema sigue funcionando**.
 
 > El chat sí expone streaming (`POST /chat/stream`, SSE) con `POST /chat` como fallback. La ventana
 > de rate limit de `/chat/stream` es la misma que la de `/chat` (20/min, deducida antes de abrir el

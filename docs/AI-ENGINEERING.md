@@ -148,6 +148,58 @@ peligroso cuando se equivoca**. El set de casos de prueba queda como evidencia.
 
 <!-- Agregar las entradas acá, de la más reciente a la más antigua. -->
 
+### [20261030] Paso a cloud sin PII de clientes (`cloud/main`) — en curso
+
+**Objetivo.** Llevar el asistente a un entorno **productivo real** sin modelo local: Groq con
+`openai/gpt-oss-120b` (free tier), garantizando que **ningún dato personal de clientes** llegue al
+modelo. El TP queda congelado en `main` con Ollama local; todo el desarrollo cloud vive en la rama
+`cloud/main`.
+
+**Contexto para el agente.** `AGENTS.md` §3.3/§3.4, `docs/CASOS_DE_USO.md` (CU07),
+`backend/app/mcp_server.py`, `services/llm/{agent,assistant,guardrails,rag}.py`, `docs/SEGURIDAD.md`
+§5.4 y ADR 0003 (embeddings locales). El trabajo se guía por el change
+`openspec/changes/cloud-groq-sin-pii/`.
+
+**Prompts clave.**
+1. *"El TP queda tal cual. Ahora es un entorno productivo real sin modelo local: usamos sólo
+   gpt-oss-120b con Groq. ¿Qué consideraciones de privacidad tengo que tener, sobre todo legal, por
+   compartir datos personales de clientes con la IA?"*
+2. *"Quiero que no enviemos datos personales al modelo. Groq free tier, sin ruteo híbrido, sólo
+   cloud. ¿Podemos configurar el MCP para que no permita acciones ni consultas sobre clientes?"*
+3. *"Opción B: mantenemos el nombre y el asistente usable, no se envía otra PII. Bloqueamos lectura
+   y escritura de clientes por chat. Agregamos filtro a la entrada. Si `crear_venta` puede resolver
+   el id por nombre, la dejamos."*
+4. *"Documentá primero las decisiones en ADRs/OpenSpec para poder levantarlas desde otra sesión."*
+
+**Iteraciones y hallazgos.**
+- **El nombre de rama pedido (`main/cloud`) es imposible en git:** `main` ya existe como ref y git
+  guardaría `main/cloud` dentro de `refs/heads/main/`, que es un archivo. Se usó **`cloud/main`**.
+- **Efecto dominó de las tools de clientes:** no alcanza con borrar `listar_clientes` y
+  `crear_cliente`; `crear_venta`, `consultar_saldo_cliente` y `listar_clientes_pendientes` dependen
+  de resolver un cliente. La salida fue **minimizar** (nombre + montos), no eliminar el dominio.
+- **La resolución por nombre ya existía** (`_match_by_name`, `resolve_invalid_references`,
+  `_resolve_client`): el cambio es invertir el flujo para que el **nombre** sea la entrada de
+  `crear_venta`, en vez de que el modelo copie un ObjectId que ya no puede obtener.
+- **La PII no viaja sólo por las tools:** el usuario puede escribir un teléfono o un domicilio en el
+  chat. Bloquear tools es necesario pero **no suficiente**: se agregó `redact_pii` en la entrada y
+  en el historial reenviado.
+- **`notes` está en 7 schemas y en los `model_dump` de ventas y clientes.** Se omite en
+  `listar_ventas`, `crear_venta` y `resumen_negocio`: son notas internas que no aportan a la
+  operatoria del chat.
+- **El RAG corre dentro del subproceso MCP** y usa `get_llm()`: el proveedor hay que propagarlo al
+  entorno del subproceso, condicionado a `LLM_PROVIDER=groq` para no filtrar la API key en local.
+- **Decisión de diseño:** proveedor configurable (ADR 0009) en lugar de reemplazar Ollama, para no
+  romper la rama de pruebas locales.
+
+**Resultado (hasta ahora).** Bloque 0 documentado: ADR 0007/0008/0009, change `cloud-groq-sin-pii`
+(proposal, design, tasks, delta spec) y actualización de `AGENTS.md`, `docs/SEGURIDAD.md`,
+`docs/MCP.md`, `docs/ARQUITECTURA.md`. `docs/CASOS_DE_USO.md` **no se toca** (entregable validado).
+La implementación (Bloques 1–3) está pendiente.
+
+**Lección.** Cuando una decisión de privacidad parece un cambio de configuración ("cambiar el
+modelo"), conviene relevar **qué datos viajan realmente** antes de tocar código: el problema no era
+el proveedor, era el `model_dump` de un listado.
+
 ### [20261008] Adopción de OpenSpec y streaming SSE del chat — completado
 
 **Objetivo.** Dos cosas pendientes del plan: instalar un flujo Spec-Driven verificable en lugar

@@ -37,9 +37,10 @@
             │                                          │
             ▼                                          ▼
    ┌─────────────────┐                    ┌──────────────────────────┐
-   │  MongoDB Atlas  │                    │  Ollama (localhost:11434)│
-    │  SRV / M0       │                    │  qwen2.5:14b-instruct    │
-   └─────────────────┘                    │  LOCAL · sin internet    │
+   │  MongoDB Atlas  │                    │  LLM (según LLM_PROVIDER)│
+   │  SRV / M0       │                    │  local: Ollama 14B       │
+   └─────────────────┘                    │  cloud: Groq gpt-oss-120b│
+                                          │  embeddings: locales     │
                                           └──────────────────────────┘
 ```
 
@@ -173,11 +174,12 @@ venta y los pagos van **embebidos** porque siempre se leen junto con su orden.
 
 | Aspecto | Decisión | Motivo |
 |---|---|---|
-| Proveedor | **Ollama local** | Requisito: 100 % local, sin datos del negocio en la nube |
-| Modelo | `qwen2.5:14b-instruct` | Buen seguimiento de instrucciones y tool-calling en español |
-| Temperatura | `0.1` | Los datos de negocio no admiten creativity |
-| Transporte | `langchain-ollama` → HTTP a `localhost:11434` | Librarianía estándar, integra con LangChain |
+| Proveedor | **Configurable**: `LLM_PROVIDER=ollama` (local, `main`) o `groq` (`cloud/main`) | Pruebas locales sin costo + producción sin infraestructura de modelo (ADR 0009) |
+| Modelo | `qwen2.5:14b-instruct` (local) · `openai/gpt-oss-120b` (cloud) | Buen tool-calling en español; el cloud es más capaz que un 14B en CPU |
+| Temperatura | `0.1` | Los datos de negocio no admiten creatividad |
+| Transporte | `langchain-ollama` → HTTP a `localhost:11434` · `langchain-openai` → API de Groq | Librerías estándar, integran con LangChain |
 | Memoria | Historial por `thread_id` | El asistente recuerda el contexto de la conversación |
+| Privacidad | **Cero PII de clientes al modelo** en modo cloud (ADR 0007/0008) | Ley 25.326: no enviar datos personales a un proveedor externo |
 
 ### 6.2 Por qué un agente con tools y no un chatbot
 
@@ -241,9 +243,9 @@ las descubre y ejecuta con `MultiServerMCPClient` (`langchain-mcp-adapters`).
 ```
 POST /chat (router)
    └─ services/llm/assistant.py      guardrails + historial + validación de salida
-        └─ services/llm/agent.py     bucle de tool-calling (ChatOllama)
+        └─ services/llm/agent.py     bucle de tool-calling (ChatOllama | ChatOpenAI)
              └─ MultiServerMCPClient (stdio)
-                  └─ mcp_server.py   donata-mcp — 16 tools en español
+                  └─ mcp_server.py   donata-mcp — 14 tools en español (cloud/main)
                        └─ services/*  reglas de negocio (stock, ventas, clientes, reportes)
                               └─ repositories/*  →  MongoDB
    └─ services/llm/rag.py           consultar_documentacion → Chroma (embeddings locales)
@@ -290,7 +292,7 @@ Detalle completo en `docs/SEGURIDAD.md`. Resumen de la postura:
 | Motor (async) | PyMongo síncrono | FastAPI es async; PyMongo bloquearía el event loop |
 | Sin ORM, repositories con diccionarios | Beanie / MongoEngine | El control explícito de las queries atómicas de stock es crítico; un ORM lo esconde |
 | LangChain | SDK directo del modelo | Requisito explícito del TP; además aporta la abstracción de tools |
-| Ollama local | API cloud | Requisito del usuario: los datos del negocio no salen de la máquina |
+| Ollama local (`main`) / Groq cloud sin PII (`cloud/main`) | API cloud con PII | `main` mantiene todo local; el modo cloud envía sólo nombre y montos (ADR 0007/0008) |
 | Tailwind + shadcn | Ant Design / MUI | Bundle chico, control total del tema, sin dependencia pesada |
 | TanStack Query | Redux | El estado del servidor (cache, revalidación, mutaciones) es exactamente lo que resuelve |
 | Sin roles | RBAC completo | El usuario lo decidió: es un usuario único |
@@ -307,5 +309,5 @@ Dónde tocar para agregar funcionalidad sin romper lo existente:
 | Un campo nuevo en una entidad | Modelo → schema → repository → service → router → schema del frontend → componente |
 | Un tipo de notificación nuevo | Regla en `services/notifications.py` + tipo en el catálogo de `docs/CASOS_DE_USO.md` §9.1 |
 | Una tool nueva del chat IA | Tool en `services/llm/tools.py` + descripción en el system prompt + test |
-| Cambiar el modelo de IA | `OLLAMA_MODEL` en `.env`. **Probar el tool-calling antes**: no todos los modelos se comportan igual |
+| Cambiar el modelo de IA | `LLM_PROVIDER` + `OLLAMA_MODEL`/`OPENAI_MODEL` en `.env`. **Probar el tool-calling antes**: no todos los modelos se comportan igual |
 | Cambiar la política de rate limit | `middleware/security.py`, un valor por endpoint desde settings |
