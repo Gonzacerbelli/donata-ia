@@ -12,17 +12,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt ./
+COPY backend/requirements.txt ./requirements.txt
 RUN pip install --upgrade pip \
     && pip install -r requirements.txt
 
-COPY requirements-dev.txt ./
+COPY backend/requirements-dev.txt ./requirements-dev.txt
 RUN pip install -r requirements-dev.txt
 
 ARG EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
 RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('')"
 
-COPY . .
+COPY backend/ .
 
 RUN chmod +x /app/entrypoint.sh
 
