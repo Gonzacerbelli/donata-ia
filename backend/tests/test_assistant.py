@@ -42,39 +42,57 @@ async def test_chat_stream_emits_events_and_persists_turn(auth_client, monkeypat
     assert messages.json()[-1]["content"] == "Tenés 3 productos."
 
 
-async def test_chat_stream_emits_pending_action(auth_client, monkeypatch):
+async def test_chat_stream_emits_pending_action(auth_client, db, monkeypatch):
+    from app.repositories import products as products_repo
+
+    provider = await products_repo.create_provider(db, {"name": "Proveedor Stream", "active": True})
+    product = await products_repo.create_product(
+        db,
+        {
+            "name": "Manta Stream",
+            "category": "mantas",
+            "price": 1000,
+            "cost": 500,
+            "stock": 2,
+            "min_stock": 1,
+            "unit": "unidad",
+            "provider_id": provider.id,
+            "active": True,
+        },
+    )
+
     async def fake_run_agent(message, history=None, *, db=None, emit=None):
         entry = {
             "name": "proponer_accion",
             "arguments": {
-                "herramienta": "crear_cliente",
-                "argumentos": {"nombre": "Lucía Stream"},
-                "resumen": "Crear cliente Lucía Stream",
+                "herramienta": "reponer_stock",
+                "argumentos": {"producto_id": str(product.id), "cantidad": 10},
+                "resumen": "Reponer stock: sumar 10 unidades al stock",
             },
             "result": "Propuesta registrada",
             "ok": True,
         }
         if emit:
-            await emit("tool_start", {"name": "crear_cliente", "arguments": entry["arguments"]})
-            await emit("tool_end", {"name": "crear_cliente", "ok": True, "result": "ok"})
-        return "Puedo crear el cliente. ¿Confirmás?", [entry]
+            await emit("tool_start", {"name": "reponer_stock", "arguments": entry["arguments"]})
+            await emit("tool_end", {"name": "reponer_stock", "ok": True, "result": "ok"})
+        return "Puedo reponer el stock. ¿Confirmás?", [entry]
 
     monkeypatch.setattr(assistant.agent, "run_agent", fake_run_agent)
 
     resp = await auth_client.post(
-        "/chat/stream", json={"thread_id": "hilo-sse-pending", "message": "creá un cliente"}
+        "/chat/stream", json={"thread_id": "hilo-sse-pending", "message": "reponé 10 mantas"}
     )
     events = _parse_sse(resp.text)
     names = [event["event"] for event in events]
     assert names[-2:] == ["pending_action", "done"]
     pending = [event for event in events if event["event"] == "pending_action"][0]["data"]
-    assert pending["tool"] == "crear_cliente"
-    assert pending["summary"] == "Crear cliente Lucía Stream"
+    assert pending["tool"] == "reponer_stock"
+    assert pending["summary"] == "Reponer stock: sumar 10 unidades al stock"
     done = events[-1]["data"]
     assert done["pending_action"]["token"] == pending["token"]
 
-    clients = await auth_client.get("/clients?search=Lucía Stream")
-    assert clients.json() == []
+    unchanged = await products_repo.get_product(db, str(product.id))
+    assert unchanged.stock == 2
 
 
 async def test_chat_stream_emits_error_event_when_agent_fails(auth_client, monkeypatch):
@@ -96,6 +114,68 @@ async def test_chat_stream_emits_error_event_when_agent_fails(auth_client, monke
 
     messages = await auth_client.get("/chat/threads/hilo-sse-error/messages")
     assert [m["role"] for m in messages.json()] == ["user"]
+
+
+class _ProviderError(Exception):
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        if status_code is not None:
+            self.status_code = status_code
+
+
+async def test_chat_responde_503_generico_ante_falla_del_proveedor(auth_client, monkeypatch):
+    async def fake_run_agent(message, history=None, *, db=None, emit=None):
+        raise _ProviderError("connection reset")
+
+    monkeypatch.setattr(assistant.agent, "run_agent", fake_run_agent)
+
+    resp = await auth_client.post("/chat", json={"thread_id": "hilo-503", "message": "hola"})
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == assistant.UNAVAILABLE_REPLY
+
+
+async def test_chat_distingue_limite_del_proveedor(auth_client, monkeypatch):
+    async def fake_run_agent(message, history=None, *, db=None, emit=None):
+        raise _ProviderError("rate limit reached for openai/gpt-oss-120b", status_code=429)
+
+    monkeypatch.setattr(assistant.agent, "run_agent", fake_run_agent)
+
+    resp = await auth_client.post("/chat", json={"thread_id": "hilo-429", "message": "hola"})
+    assert resp.status_code == 503
+    detail = resp.json()["detail"]
+    assert detail == assistant.RATE_LIMITED_REPLY
+    assert "límite de uso" in detail
+
+
+async def test_chat_stream_distingue_limite_del_proveedor(auth_client, monkeypatch):
+    async def fake_run_agent(message, history=None, *, db=None, emit=None):
+        raise _ProviderError("rate limit reached", status_code=429)
+
+    monkeypatch.setattr(assistant.agent, "run_agent", fake_run_agent)
+
+    resp = await auth_client.post(
+        "/chat/stream", json={"thread_id": "hilo-429-sse", "message": "hola"}
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    assert events[-1]["event"] == "error"
+    assert "límite de uso" in events[-1]["data"]["detail"]
+
+
+def test_is_rate_limited_recorre_la_cadena_de_causas():
+    from app.services.llm import assistant as assistant_module
+
+    inner = _ProviderError("429", status_code=429)
+    try:
+        try:
+            raise inner
+        except Exception as exc:
+            raise RuntimeError("falló el agente") from exc
+    except RuntimeError as wrapped:
+        assert assistant_module._is_rate_limited(wrapped) is True
+
+    assert assistant_module._is_rate_limited(_ProviderError("timeout")) is False
+    assert assistant_module._is_rate_limited(RuntimeError("boom")) is False
 
 
 async def test_chat_stream_off_topic_has_no_tokens(auth_client):
@@ -812,17 +892,114 @@ async def test_chat_redacts_ids_in_unsafe_answer(auth_client, monkeypatch):
     assert resp.json()["response"] == "El id es un id interno"
 
 
-async def test_chat_write_requires_ui_confirmation(auth_client, monkeypatch):
+async def test_chat_redacta_pii_antes_de_llamar_al_modelo(auth_client, monkeypatch):
+    captured = {}
+
+    async def fake_run_agent(message, history=None, *, db=None, emit=None):
+        captured["message"] = message
+        return "Listo.", []
+
+    monkeypatch.setattr(assistant.agent, "run_agent", fake_run_agent)
+    monkeypatch.setattr(assistant.guardrails, "is_off_topic", lambda text: False)
+
+    resp = await auth_client.post(
+        "/chat",
+        json={
+            "thread_id": "hilo-pii",
+            "message": "mi telefono es 1165245400 y el mail es juan.perez@gmail.com",
+        },
+    )
+    assert resp.status_code == 200
+    sent = captured["message"]
+    assert "1165245400" not in sent
+    assert "juan.perez@gmail.com" not in sent
+    assert guardrails.REDACTED_PLACEHOLDER in sent
+
+    messages = await auth_client.get("/chat/threads/hilo-pii/messages")
+    stored = messages.json()[0]
+    assert stored["role"] == "user"
+    assert stored["content"] == sent
+
+
+async def test_chat_stream_redacta_pii_antes_de_llamar_al_modelo(auth_client, monkeypatch):
+    captured = {}
+
+    async def fake_run_agent(message, history=None, *, db=None, emit=None):
+        captured["message"] = message
+        return "Listo.", []
+
+    monkeypatch.setattr(assistant.agent, "run_agent", fake_run_agent)
+    monkeypatch.setattr(assistant.guardrails, "is_off_topic", lambda text: False)
+
+    resp = await auth_client.post(
+        "/chat/stream",
+        json={"thread_id": "hilo-pii-stream", "message": "mi instagram es @casaestilo"},
+    )
+    assert resp.status_code == 200
+    assert "@casaestilo" not in captured["message"]
+    assert guardrails.REDACTED_PLACEHOLDER in captured["message"]
+
+    messages = await auth_client.get("/chat/threads/hilo-pii-stream/messages")
+    assert "@casaestilo" not in messages.json()[0]["content"]
+
+
+async def test_chat_reenvia_historial_enmascarado(auth_client, db, user, monkeypatch):
+    from app.services import chat_history
+
+    await chat_history.create_thread(db, str(user.id), "hilo-pii-viejo")
+    await chat_history.append_message(
+        db, "hilo-pii-viejo", "user", "mi telefono es 1165245400 y vivo en Calle 123"
+    )
+    await chat_history.append_message(db, "hilo-pii-viejo", "assistant", "Anotado.")
+
+    captured = {}
+
+    async def fake_run_agent(message, history=None, *, db=None, emit=None):
+        captured["history"] = list(history or [])
+        return "Listo.", []
+
+    monkeypatch.setattr(assistant.agent, "run_agent", fake_run_agent)
+
+    resp = await auth_client.post(
+        "/chat", json={"thread_id": "hilo-pii-viejo", "message": "¿cuánto stock hay?"}
+    )
+    assert resp.status_code == 200
+    joined = " ".join(content for _, content in captured["history"])
+    assert "1165245400" not in joined
+    assert guardrails.REDACTED_PLACEHOLDER in joined
+
+
+async def test_chat_write_requires_ui_confirmation(auth_client, db, monkeypatch):
+    from app.repositories import products as products_repo
+
+    provider = await products_repo.create_provider(
+        db, {"name": "Proveedor Confirm", "active": True}
+    )
+    product = await products_repo.create_product(
+        db,
+        {
+            "name": "Manta Confirmada",
+            "category": "mantas",
+            "price": 1000,
+            "cost": 500,
+            "stock": 2,
+            "min_stock": 1,
+            "unit": "unidad",
+            "provider_id": provider.id,
+            "active": True,
+        },
+    )
+
     async def fake_run_agent(message, history=None, *, db=None):
         return (
-            "Puedo crear el cliente. ¿Confirmás?",
+            "Puedo reponer el stock. ¿Confirmás?",
             [
                 {
                     "name": "proponer_accion",
                     "arguments": {
-                        "herramienta": "crear_cliente",
-                        "argumentos": {"nombre": "Lucía Confirmada"},
-                        "resumen": "Crear cliente Lucía Confirmada",
+                        "herramienta": "reponer_stock",
+                        "argumentos": {"producto_id": str(product.id), "cantidad": 10},
+                        "resumen": "Reponer stock: sumar 10 unidades al stock",
                     },
                     "result": "Propuesta registrada",
                     "ok": True,
@@ -833,15 +1010,15 @@ async def test_chat_write_requires_ui_confirmation(auth_client, monkeypatch):
     monkeypatch.setattr(assistant.agent, "run_agent", fake_run_agent)
 
     resp = await auth_client.post(
-        "/chat", json={"thread_id": "hilo-4", "message": "creá un cliente"}
+        "/chat", json={"thread_id": "hilo-4", "message": "reponé 10 mantas"}
     )
     assert resp.status_code == 200
     pending = resp.json()["pending_action"]
-    assert pending["tool"] == "crear_cliente"
-    assert pending["summary"] == "Crear cliente Lucía Confirmada"
+    assert pending["tool"] == "reponer_stock"
+    assert pending["summary"] == "Reponer stock: sumar 10 unidades al stock"
 
-    clients = await auth_client.get("/clients?search=Lucía Confirmada")
-    assert clients.json() == []
+    unchanged = await products_repo.get_product(db, str(product.id))
+    assert unchanged.stock == 2
 
     confirmed = await auth_client.post(
         "/chat/confirm", json={"thread_id": "hilo-4", "token": pending["token"]}
@@ -852,11 +1029,105 @@ async def test_chat_write_requires_ui_confirmation(auth_client, monkeypatch):
     import re
 
     confirmation = confirmed.json()["response"]
-    assert confirmation.startswith("Listo, quedó hecho: Crear cliente Lucía Confirmada.")
+    assert confirmation.startswith("Listo, quedó hecho: Reponer stock: sumar 10 unidades al stock.")
     assert re.search(r"\b[0-9a-f]{24}\b", confirmation) is None
 
-    clients = await auth_client.get("/clients?search=Lucía Confirmada")
-    assert [c["name"] for c in clients.json()] == ["Lucía Confirmada"]
+    updated = await products_repo.get_product(db, str(product.id))
+    assert updated.stock == 12
+
+
+async def test_chat_confirm_resuelve_cliente_por_nombre(auth_client, db, user):
+    from app.repositories import clients as clients_repo
+    from app.repositories import products as products_repo
+    from app.repositories import sales as sales_repo
+    from app.services import pending_actions
+
+    provider = await products_repo.create_provider(db, {"name": "Proveedor Nombre", "active": True})
+    product = await products_repo.create_product(
+        db,
+        {
+            "name": "Tapiz Nombre",
+            "category": "tapices",
+            "price": 1000,
+            "cost": 500,
+            "stock": 10,
+            "min_stock": 1,
+            "unit": "unidad",
+            "provider_id": provider.id,
+            "active": True,
+        },
+    )
+    client = await clients_repo.create_client(
+        db, {"name": "Camila Duarte", "type": "minorista", "active": True}
+    )
+
+    entry = pending_actions.create(
+        user_id=str(user.id),
+        thread_id="hilo-confirm-nombre",
+        tool="crear_venta",
+        args={
+            "cliente_id": "Camila Duarte",
+            "items": [{"product_id": str(product.id), "qty": 2}],
+        },
+        summary="Crear venta de 2 unidades",
+    )
+    resp = await auth_client.post(
+        "/chat/confirm", json={"thread_id": "hilo-confirm-nombre", "token": entry["token"]}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["pending_action"] is None
+    assert body["tool_calls"][0]["arguments"]["cliente_id"] == str(client.id)
+
+    sales = await sales_repo.list_sales(db, client_id=str(client.id))
+    assert len(sales) == 1
+    assert sales[0].total == 2000
+
+
+async def test_chat_confirm_no_adivina_cliente_ambiguo(auth_client, db, user):
+    from app.repositories import clients as clients_repo
+    from app.services import pending_actions
+
+    for name in ("Marta Gómez", "Marta Pérez"):
+        await clients_repo.create_client(db, {"name": name, "type": "minorista", "active": True})
+
+    entry = pending_actions.create(
+        user_id=str(user.id),
+        thread_id="hilo-confirm-ambiguo",
+        tool="crear_venta",
+        args={
+            "cliente_id": "Marta",
+            "items": [{"description": "Tapiz", "qty": 1, "unit_price": 1000}],
+        },
+        summary="Crear venta de 1 unidad",
+    )
+    resp = await auth_client.post(
+        "/chat/confirm", json={"thread_id": "hilo-confirm-ambiguo", "token": entry["token"]}
+    )
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert "más de un cliente" in detail
+    assert "nombre completo" in detail
+
+
+async def test_chat_confirm_rechaza_cliente_inexistente(auth_client, db, user):
+    from app.services import pending_actions
+
+    entry = pending_actions.create(
+        user_id=str(user.id),
+        thread_id="hilo-confirm-fantasma",
+        tool="crear_venta",
+        args={
+            "cliente_id": "Cliente Fantasma",
+            "items": [{"description": "Tapiz", "qty": 1, "unit_price": 1000}],
+        },
+        summary="Crear venta de 1 unidad",
+    )
+    resp = await auth_client.post(
+        "/chat/confirm", json={"thread_id": "hilo-confirm-fantasma", "token": entry["token"]}
+    )
+    assert resp.status_code == 422
+    assert "no existe el cliente" in resp.json()["detail"]
 
 
 async def test_chat_confirm_rejects_unknown_token(auth_client):
@@ -886,7 +1157,6 @@ def _stub_write_tool(name="crear_venta", schema=None):
             "properties": {
                 "cliente_id": {"type": "string"},
                 "items": {"type": "array"},
-                "notas": {"type": "string", "default": ""},
                 "pago_porcentaje": {
                     "type": "number",
                     "default": 0,
@@ -988,7 +1258,6 @@ def test_write_call_is_converted_to_a_proposal_and_never_executed():
                 "cliente_id": "1",
                 "items": [{"qty": 7}],
                 "pago_porcentaje": 50,
-                "notas": "Envío por Andreani",
             },
         },
     )
@@ -996,7 +1265,6 @@ def test_write_call_is_converted_to_a_proposal_and_never_executed():
     assert entry["arguments"]["herramienta"] == "crear_venta"
     assert entry["arguments"]["argumentos"]["cliente_id"] == "1"
     assert "seña del 50%" in entry["arguments"]["resumen"]
-    assert "Andreani" in entry["arguments"]["resumen"]
     assert entry["ok"] is True
     assert "propuesta registrada" in entry["result"].lower()
 
@@ -1020,7 +1288,7 @@ def test_write_call_written_as_text_becomes_a_proposal():
         "Te propongo esto:\n```json\n"
         'crear_venta(cliente_id="507f1f77bcf86cd799439011", '
         'items=[{"product_id": "507f1f77bcf86cd799439012", "qty": 7}], '
-        'notas="Envío por Andreani", pago_porcentaje=50)\n```'
+        "pago_porcentaje=50)\n```"
     )
     entry = agent._text_call_entry(text, write_tools)
     assert entry is not None
@@ -1138,8 +1406,8 @@ def test_has_proposal_detects_registered_proposal_only():
     from app.services.llm import agent
 
     log = [
-        {"name": "listar_clientes", "arguments": {}, "result": [], "ok": True},
-        {"name": "crear_cliente", "arguments": {}, "result": "Argumentos inválidos", "ok": False},
+        {"name": "listar_ventas", "arguments": {}, "result": [], "ok": True},
+        {"name": "crear_venta", "arguments": {}, "result": "Argumentos inválidos", "ok": False},
     ]
     assert agent._has_proposal(log) is False
     log.append(
@@ -1151,7 +1419,6 @@ def test_has_proposal_detects_registered_proposal_only():
 def test_summary_for_hides_ids_and_uses_spanish():
     from app.services.llm import agent
 
-    assert agent._summary_for("crear_cliente", {"nombre": "Marta"}) == "Crear cliente Marta"
     assert agent._summary_for("cancelar_venta", {}) == "Cancelar la venta"
     assert (
         agent._summary_for("registrar_pago", {"monto": 3750, "tipo": "adelanto"})
@@ -1162,10 +1429,9 @@ def test_summary_for_hides_ids_and_uses_spanish():
         {
             "items": [{"qty": 7}],
             "pago_porcentaje": 50,
-            "notas": "Envío por Andreani",
         },
     )
-    assert venta == "Crear venta de 7 unidades con seña del 50% (Envío por Andreani)"
+    assert venta == "Crear venta de 7 unidades con seña del 50%"
     assert (
         agent._summary_for("reponer_stock", {"cantidad": 10, "precio_venta": 35000})
         == "Reponer stock: sumar 10 unidades al stock y poner el precio de venta en 35000 pesos"
@@ -1266,21 +1532,9 @@ async def test_chat_confirm_rejects_invalid_arguments(auth_client, user):
 def test_write_tools_never_reach_the_agent():
     from app.services.llm import agent
 
-    propose = agent._propose_tool(
-        [
-            _stub_write_tool(
-                name="crear_cliente",
-                schema={
-                    "type": "object",
-                    "properties": {"nombre": {"type": "string"}},
-                    "required": ["nombre"],
-                },
-            )
-        ]
-    )
+    propose = agent._propose_tool([_stub_reponer_tool()])
     assert propose.name == "proponer_accion"
     assert agent.WRITE_TOOLS == {
-        "crear_cliente",
         "crear_venta",
         "registrar_pago",
         "cancelar_venta",
@@ -1288,14 +1542,14 @@ def test_write_tools_never_reach_the_agent():
     }
     result = propose.invoke(
         {
-            "herramienta": "crear_cliente",
-            "argumentos": {"nombre": "Nora"},
-            "resumen": "Crear cliente",
+            "herramienta": "reponer_stock",
+            "argumentos": {"producto_id": "1", "cantidad": 10},
+            "resumen": "Reponer stock",
         }
     )
     assert "registrada" in result.lower()
 
-    read_only = propose.invoke({"herramienta": "listar_clientes", "argumentos": {}, "resumen": "x"})
+    read_only = propose.invoke({"herramienta": "listar_ventas", "argumentos": {}, "resumen": "x"})
     assert "no es una acción válida" in read_only
 
 
@@ -1306,17 +1560,17 @@ def test_pending_action_accepts_dict_or_json_string():
         {
             "name": "proponer_accion",
             "arguments": {
-                "herramienta": "crear_cliente",
-                "argumentos": '{"nombre": "Ana Lunes"}',
-                "resumen": "Crear cliente Ana Lunes",
+                "herramienta": "reponer_stock",
+                "argumentos": '{"producto_id": "1", "cantidad": 10}',
+                "resumen": "Reponer stock",
             },
         }
     ]
     pending = assistant._pending_from(calls, user_id="u-normalize", thread_id="t-normalize")
     assert pending is not None
-    assert pending["args"] == {"nombre": "Ana Lunes"}
+    assert pending["args"] == {"producto_id": "1", "cantidad": 10}
 
-    calls[0]["arguments"]["argumentos"] = {"nombre": "Ana Martes"}
+    calls[0]["arguments"]["argumentos"] = {"producto_id": "2", "cantidad": 20}
     pending = assistant._pending_from(calls, user_id="u-normalize-2", thread_id="t-normalize-2")
     assert pending is not None
-    assert pending["args"] == {"nombre": "Ana Martes"}
+    assert pending["args"] == {"producto_id": "2", "cantidad": 20}

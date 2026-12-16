@@ -6,8 +6,6 @@ EXPECTED_TOOLS = {
     "listar_productos_a_reponer",
     "consultar_producto",
     "consultar_precios",
-    "listar_clientes",
-    "crear_cliente",
     "listar_ventas",
     "consultar_saldo_cliente",
     "listar_clientes_pendientes",
@@ -19,40 +17,84 @@ EXPECTED_TOOLS = {
     "consultar_documentacion",
 }
 
+CLIENT_TOOLS = {"listar_clientes", "crear_cliente"}
+
+
+async def _create_client(db, name, **extra):
+    from app.repositories import clients as clients_repo
+
+    return await clients_repo.create_client(
+        db, {"name": name, "type": "minorista", "active": True, **extra}
+    )
+
 
 async def test_mcp_exposes_business_tools():
     tools = await mcp.get_tools()
     assert EXPECTED_TOOLS.issubset(set(tools))
 
 
-async def test_mcp_tool_creates_client(db):
-    from app.mcp_server import crear_cliente, listar_clientes
-
-    created = await crear_cliente.fn(nombre="Cliente MCP", tipo="mayorista")
-    assert created["name"] == "Cliente MCP"
-    listed = await listar_clientes.fn(query="MCP")
-    assert any(c["id"] == created["id"] for c in listed)
+async def test_mcp_no_expone_tools_de_clientes():
+    tools = await mcp.get_tools()
+    assert CLIENT_TOOLS.isdisjoint(set(tools))
 
 
-async def test_mcp_crear_cliente_guarda_telefono_y_direccion(db):
-    from app.mcp_server import crear_cliente, listar_clientes
+async def test_mcp_consultar_saldo_cliente_no_devuelve_datos_de_contacto(db):
+    from app.mcp_server import consultar_saldo_cliente
 
-    created = await crear_cliente.fn(
-        nombre="Marta MCP",
-        telefono="1165245400",
-        direccion="Avenida Libertador 312, Córdoba",
+    await _create_client(
+        db,
+        "Casa & Estilo",
+        phone="1165245400",
+        email="casa@estilo.com",
+        instagram="@casaestilo",
+        address="Avenida Libertador 312",
+        notes="Paga siempre en efectivo",
     )
-    assert created["phone"] == "1165245400"
-    assert created["address"] == "Avenida Libertador 312, Córdoba"
+    saldo = await consultar_saldo_cliente.fn(cliente="Casa & Estilo")
+    assert set(saldo["cliente"]) == {"nombre"}
+    serialized = str(saldo)
+    for forbidden in ("1165245400", "casa@estilo.com", "casaestilo", "Libertador", "efectivo"):
+        assert forbidden not in serialized
 
-    listed = await listar_clientes.fn(query="Marta MCP")
-    assert listed[0]["address"] == "Avenida Libertador 312, Córdoba"
+
+async def test_mcp_listar_clientes_pendientes_no_devuelve_datos_de_contacto(db):
+    from app.mcp_server import listar_clientes_pendientes
+    from app.repositories import products as products_repo
+    from app.schemas.entities import SaleCreate
+    from app.services import sales as sales_service
+
+    provider = await products_repo.create_provider(db, {"name": "Proveedor PII", "active": True})
+    product = await products_repo.create_product(
+        db,
+        {
+            "name": "Manta PII",
+            "category": "mantas",
+            "price": 1000,
+            "cost": 500,
+            "stock": 10,
+            "min_stock": 1,
+            "unit": "unidad",
+            "provider_id": provider.id,
+            "active": True,
+        },
+    )
+    client = await _create_client(db, "Cliente PII", phone="1165245400", notes="Nota interna")
+    await sales_service.create_sale(
+        db,
+        SaleCreate(client_id=str(client.id), items=[{"product_id": str(product.id), "qty": 1}]),
+    )
+
+    rows = await listar_clientes_pendientes.fn()
+    row = next(r for r in rows if r["nombre"] == "Cliente PII")
+    assert set(row) == {"nombre", "tipo", "ordenes_pendientes", "saldo"}
+    assert "1165245400" not in str(rows)
+    assert "Nota interna" not in str(rows)
 
 
-async def test_mcp_crear_venta_registra_sena_notas_y_stock(db):
+async def test_mcp_crear_venta_por_nombre_de_cliente_sin_notas(db):
     from bson import ObjectId
 
-    from app.mcp_server import buscar_productos, crear_cliente, crear_venta
+    from app.mcp_server import buscar_productos, crear_venta
     from app.repositories import products as products_repo
 
     provider = await products_repo.create_provider(db, {"name": "Proveedor MCP", "active": True})
@@ -70,17 +112,18 @@ async def test_mcp_crear_venta_registra_sena_notas_y_stock(db):
             "active": True,
         },
     )
-    client = await crear_cliente.fn(nombre="Marta Venta MCP")
+    await _create_client(db, "Marta Venta MCP")
 
     sale = await crear_venta.fn(
-        cliente_id=client["id"],
+        cliente_id="Marta Venta MCP",
         items=[{"product_id": str(product.id), "qty": 7}],
         envio=500,
-        notas="Envío por Andreani",
         pago_porcentaje=50,
     )
     assert sale["total"] == 7500
-    assert sale["notes"] == "Envío por Andreani"
+    assert sale["cliente"] == "Marta Venta MCP"
+    assert "notes" not in sale
+    assert "cliente_id" not in sale
     assert sale["payments"][0]["type"] == "adelanto"
     assert sale["payments"][0]["amount"] == 3750
     assert sale["status"] == "pendiente"
@@ -92,13 +135,79 @@ async def test_mcp_crear_venta_registra_sena_notas_y_stock(db):
 
     with pytest.raises(ValueError):
         await crear_venta.fn(
-            cliente_id=client["id"],
+            cliente_id="Marta Venta MCP",
             items=[{"product_id": str(product.id), "qty": 1}],
             pago_monto=99999,
         )
 
     listed = await buscar_productos.fn(query="trípode")
     assert listed[0]["stock"] == 3
+
+
+async def test_mcp_crear_venta_no_adivina_cliente_ambiguo(db):
+    import pytest
+
+    from app.mcp_server import crear_venta
+
+    await _create_client(db, "Marta Gómez")
+    await _create_client(db, "Marta Pérez")
+
+    with pytest.raises(ValueError, match="más de un cliente"):
+        await crear_venta.fn(
+            cliente_id="Marta", items=[{"description": "Tapiz", "qty": 1, "unit_price": 1000}]
+        )
+
+    with pytest.raises(ValueError, match="No existe"):
+        await crear_venta.fn(
+            cliente_id="Cliente Inexistente",
+            items=[{"description": "Tapiz", "qty": 1, "unit_price": 1000}],
+        )
+
+
+async def test_mcp_listar_ventas_no_devuelve_notas(db):
+    from app.mcp_server import listar_ventas
+    from app.schemas.entities import SaleCreate
+    from app.services import sales as sales_service
+
+    client = await _create_client(db, "Cliente Notas MCP")
+    await sales_service.create_sale(
+        db,
+        SaleCreate(
+            client_id=str(client.id),
+            items=[{"description": "Tapiz", "qty": 1, "unit_price": 1000}],
+            notes="Nota interna que no debe salir",
+        ),
+    )
+
+    sales = await listar_ventas.fn(cliente_id="Cliente Notas MCP")
+    assert sales
+    assert "notes" not in sales[0]
+    assert "Nota interna que no debe salir" not in str(sales)
+
+
+async def test_mcp_consultar_saldo_no_adivina_cliente_ambiguo(db):
+    from app.mcp_server import consultar_saldo_cliente
+
+    await _create_client(db, "Marta Gómez")
+    await _create_client(db, "Marta Pérez")
+
+    saldo = await consultar_saldo_cliente.fn(cliente="Marta")
+    assert "más de un cliente" in saldo["error"]
+
+    exacto = await consultar_saldo_cliente.fn(cliente="Marta Gómez")
+    assert exacto["cliente"]["nombre"] == "Marta Gómez"
+
+
+async def test_mcp_listar_ventas_no_adivina_cliente_ambiguo(db):
+    import pytest
+
+    from app.mcp_server import listar_ventas
+
+    await _create_client(db, "Marta Gómez")
+    await _create_client(db, "Marta Pérez")
+
+    with pytest.raises(ValueError, match="más de un cliente"):
+        await listar_ventas.fn(cliente_id="Marta")
 
 
 async def test_mcp_listar_productos_a_reponer_devuelve_solo_bajo_minimo(db):
@@ -204,7 +313,7 @@ async def test_mcp_reponer_stock_suma_unidades_y_actualiza_precio(db):
 async def _seed_cliente_con_ventas(db):
     from bson import ObjectId
 
-    from app.mcp_server import cancelar_venta, crear_cliente, crear_venta
+    from app.mcp_server import cancelar_venta, crear_venta
     from app.repositories import products as products_repo
 
     provider = await products_repo.create_provider(db, {"name": "Proveedor Saldo", "active": True})
@@ -222,24 +331,23 @@ async def _seed_cliente_con_ventas(db):
             "active": True,
         },
     )
-    client = await crear_cliente.fn(nombre="Cliente Saldo MCP")
+    client = await _create_client(db, "Cliente Saldo MCP")
     await crear_venta.fn(
-        cliente_id=client["id"],
+        cliente_id="Cliente Saldo MCP",
         items=[{"product_id": str(product.id), "qty": 7}],
         envio=500,
         pago_porcentaje=50,
     )
     cancelada = await crear_venta.fn(
-        cliente_id=client["id"], items=[{"product_id": str(product.id), "qty": 1}]
+        cliente_id="Cliente Saldo MCP", items=[{"product_id": str(product.id), "qty": 1}]
     )
     await cancelar_venta.fn(venta_id=cancelada["id"])
     return client
 
 
 async def test_mcp_listas_aceptan_nulls_como_vacios(db):
-    from app.mcp_server import listar_clientes, listar_ventas
+    from app.mcp_server import listar_ventas
 
-    assert isinstance(await listar_clientes.fn(query=None, tipo=None), list)
     assert isinstance(await listar_ventas.fn(estado=None, cliente_id=None, limite=None), list)
 
 
@@ -247,7 +355,7 @@ async def test_mcp_consultar_saldo_cliente_excluye_canceladas(db):
     from app.mcp_server import consultar_saldo_cliente
 
     client = await _seed_cliente_con_ventas(db)
-    saldo = await consultar_saldo_cliente.fn(cliente=client["id"])
+    saldo = await consultar_saldo_cliente.fn(cliente=str(client.id))
     assert saldo["cliente"]["nombre"] == "Cliente Saldo MCP"
     assert saldo["ordenes"] == 2
     assert saldo["canceladas"] == 1

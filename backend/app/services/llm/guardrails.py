@@ -432,3 +432,46 @@ def sanitize_answer(answer: str) -> str:
     text = strip_tool_call_blocks(answer)
     text = _HEX_ID.sub("un id interno", text)
     return _MONEY_DECIMAL.sub(_decimal_to_int, text)
+
+
+REDACTED_PLACEHOLDER = "[dato oculto]"
+
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+_INSTAGRAM = re.compile(r"(?<![\w.@])@[A-Za-z0-9._]{2,30}")
+
+_ADDRESS = re.compile(
+    r"(?<![\w])(?:av\.?|avenida|calle|pasaje|ruta|boulevard|bv\.?)\s+"
+    r"(?:[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ.'\-]*\s+){0,3}"
+    r"(?:al\s+)?\d{1,5}(?![\w])",
+    re.IGNORECASE,
+)
+
+_PHONE = re.compile(
+    r"(?<![\w])"
+    r"(?:"
+    r"\+?54[\s.\-]?(?:9[\s.\-]?)?\d{2,4}[\s.\-]?\d{3,4}[\s.\-]?\d{3,4}"
+    r"|0\d{2,4}[\s.\-]\d{3,4}[\s.\-]?\d{3,4}"
+    r"|\d{2,4}[\s.\-]\d{3,4}[\s.\-]\d{3,4}"
+    r"|\d{10,11}"
+    r")"
+    r"(?![\w])"
+)
+
+_DOCUMENT = re.compile(r"(?<![\w])(?:\d{2}[.\-]?\d{8}[.\-]?\d|\d{8})(?![\w])")
+
+
+def redact_pii(text: str) -> str:
+    """Enmascara datos personales escritos a mano antes de enviarlos al modelo.
+
+    Cubre teléfonos, emails, CUIT/CUIL/DNI, usuarios de Instagram y domicilios. El nombre
+    del cliente NO se enmascara: es la clave operativa del asistente.
+    """
+    if not text:
+        return text
+    result = _ADDRESS.sub(REDACTED_PLACEHOLDER, text)
+    result = _EMAIL.sub(REDACTED_PLACEHOLDER, result)
+    result = _INSTAGRAM.sub(REDACTED_PLACEHOLDER, result)
+    result = _PHONE.sub(REDACTED_PLACEHOLDER, result)
+    result = _DOCUMENT.sub(REDACTED_PLACEHOLDER, result)
+    return result

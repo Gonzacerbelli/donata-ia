@@ -9,6 +9,24 @@ from . import agent, guardrails
 
 WRITE_TOOLS = agent.WRITE_TOOLS
 
+UNAVAILABLE_REPLY = "El asistente no está disponible en este momento"
+RATE_LIMITED_REPLY = (
+    "El asistente alcanzó su límite de uso por un momento. Esperá un minuto y volvé a intentar."
+)
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "status_code", None) == 429:
+            return True
+        if type(current).__name__ in ("RateLimitError", "TooManyRequests"):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
 
 def _normalize_args(raw: Any) -> dict:
     if isinstance(raw, dict):
@@ -74,6 +92,7 @@ async def _finalize_turn(
 
 
 async def handle_message(db, user_id: str, thread_id: str, message: str) -> dict:
+    message = guardrails.redact_pii(message)
     await chat_history.create_thread(db, user_id, thread_id)
     await chat_history.append_message(db, thread_id, "user", message)
 
@@ -90,18 +109,20 @@ async def handle_message(db, user_id: str, thread_id: str, message: str) -> dict
     history = await chat_history.list_messages(
         db, user_id, thread_id, limit=settings.chat_history_limit
     )
-    prior = [(m.role, m.content) for m in history[:-1]]
+    prior = [(m.role, guardrails.redact_pii(m.content)) for m in history[:-1]]
 
     try:
         reply, tool_calls = await agent.run_agent(message, prior, db=db)
     except Exception as exc:
-        raise DependencyUnavailableError("El asistente no está disponible en este momento") from exc
+        detail = RATE_LIMITED_REPLY if _is_rate_limited(exc) else UNAVAILABLE_REPLY
+        raise DependencyUnavailableError(detail) from exc
 
     return await _finalize_turn(db, user_id, thread_id, reply, tool_calls)
 
 
 async def stream_message(db, user_id: str, thread_id: str, message: str):
     """Genera los eventos (evento, payload) de un turno para transmitir por SSE."""
+    message = guardrails.redact_pii(message)
     yield "start", {"thread_id": thread_id}
 
     if settings.guardrails_enabled and guardrails.is_off_topic(message):
@@ -122,7 +143,7 @@ async def stream_message(db, user_id: str, thread_id: str, message: str):
     history = await chat_history.list_messages(
         db, user_id, thread_id, limit=settings.chat_history_limit
     )
-    prior = [(m.role, m.content) for m in history]
+    prior = [(m.role, guardrails.redact_pii(m.content)) for m in history]
 
     queue: asyncio.Queue = asyncio.Queue()
     outcome: dict[str, Any] = {}
@@ -135,8 +156,8 @@ async def stream_message(db, user_id: str, thread_id: str, message: str):
             reply, tool_calls = await agent.run_agent(message, prior, db=db, emit=emit)
             outcome["reply"] = reply
             outcome["tool_calls"] = tool_calls
-        except Exception:
-            outcome["error"] = "El asistente no está disponible en este momento"
+        except Exception as exc:
+            outcome["error"] = RATE_LIMITED_REPLY if _is_rate_limited(exc) else UNAVAILABLE_REPLY
         finally:
             await queue.put((None, None))
 
@@ -231,6 +252,8 @@ async def confirm_pending(db, user_id: str, thread_id: str, token: str) -> dict:
     problems = agent.validate_args(entry["tool"], agent.tool_schema(tool), entry["args"])
     if problems:
         raise UnprocessableError("No se pudo ejecutar: " + "; ".join(problems))
+
+    entry["args"] = await agent.resolve_client_reference(db, entry["args"])
 
     ref_problems = await agent.check_references(db, entry["tool"], entry["args"])
     if ref_problems:

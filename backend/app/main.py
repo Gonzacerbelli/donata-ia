@@ -75,12 +75,32 @@ async def _check_ollama() -> bool:
         return False
 
 
+async def _check_groq() -> bool:
+    if not settings.openai_api_key:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(
+                f"{settings.openai_base_url.rstrip('/')}/models",
+                headers={"Authorization": f"Bearer {settings.openai_api_key}"},
+            )
+        return response.status_code == 200
+    except Exception:  # pragma: no cover - health tolerante a caídas de IA
+        return False
+
+
+async def _check_llm() -> bool:
+    if settings.llm_provider == "groq":
+        return await _check_groq()
+    return await _check_ollama()
+
+
 @app.get("/health")
 async def health():
     mongo_ok = await ping()
-    ollama_ok = await _check_ollama()
-    healthy = mongo_ok and ollama_ok
+    llm_ok = await _check_llm()
+    healthy = mongo_ok and llm_ok
     return {
         "status": "ok" if healthy else "degraded",
-        "services": {"mongo": mongo_ok, "ollama": ollama_ok},
+        "services": {"mongo": mongo_ok, "llm": llm_ok},
     }

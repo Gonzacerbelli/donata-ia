@@ -225,10 +225,10 @@ pesos enteros, preguntar cuando falten datos, preguntar ante ambigüedad.
 ### 6.5 Degradación
 
 ```
-Ollama caído  →  GET /health reporta degraded
-              →  POST /chat devuelve 503 con mensaje claro
-              →  la UI informa "el asistente no está disponible"
-              →  TODO EL RESTO DEL SISTEMA SIGUE OPERANDO
+Proveedor de LLM caído (Ollama local o Groq)  →  GET /health reporta degraded
+                                             →  POST /chat devuelve 503 con mensaje claro
+                                             →  la UI informa "el asistente no está disponible"
+                                             →  TODO EL RESTO DEL SISTEMA SIGUE OPERANDO
 ```
 
 La IA es un accesorio del sistema de gestión, nunca un punto único de falla. Esto es

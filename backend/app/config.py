@@ -1,5 +1,6 @@
 import secrets
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -46,6 +47,12 @@ class Settings(BaseSettings):
     ollama_max_tokens: int = 2048
     ollama_timeout: float = 120.0
     ollama_num_ctx: int = 8192
+
+    llm_provider: Literal["ollama", "groq"] = "ollama"
+    openai_api_key: str = ""
+    openai_base_url: str = "https://api.groq.com/openai/v1"
+    openai_model: str = "openai/gpt-oss-120b"
+    openai_timeout: float = 60.0
 
     chroma_dir: str = "data/chroma"
     embedding_provider: str = "huggingface"

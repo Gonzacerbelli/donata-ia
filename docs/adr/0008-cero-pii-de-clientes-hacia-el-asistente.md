@@ -23,9 +23,11 @@ Se adopta la **opción 2** con reglas cerradas:
 
 - **Se eliminan del MCP** las tools `listar_clientes` y `crear_cliente`. El alta de clientes se hace
   por la **UI del módulo de clientes**, completando los campos a mano.
-- **El cliente se identifica sólo por nombre.** `crear_venta` recibe el nombre en `cliente_id` y el
-  backend lo resuelve a un id real (`_resolve_client`). Si el nombre es ambiguo, no se adivina: se
-  pide el nombre completo. El modelo nunca pide ni recibe ids.
+- **El cliente se identifica sólo por nombre.** `crear_venta`, `listar_ventas` y
+  `consultar_saldo_cliente` reciben el nombre y lo resuelven a un id real con
+  `_resolve_client_unique`, que sólo acepta coincidencia **exacta y única** (o un id válido). Si
+  hay más de un cliente que coincide, no se adivina: se responde que hace falta el nombre completo.
+  El modelo nunca pide ni recibe ids.
 - **Se omite `notes` en todo lo que se envía al asistente**: `listar_ventas`, `crear_venta` y
   `resumen_negocio`. Las notas son internas del sistema y no aportan a la operatoria del chat.
 - **Se mantienen** `consultar_saldo_cliente` y `listar_clientes_pendientes` (devuelven `nombre`,

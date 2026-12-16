@@ -1,10 +1,12 @@
 import asyncio
 
 from langchain_core.documents import Document
+from langchain_core.language_models import BaseChatModel
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable, RunnablePassthrough
 from langchain_ollama import ChatOllama
+from langchain_openai import ChatOpenAI
 
 from ...config import settings
 from . import vector_store
@@ -28,11 +30,20 @@ def format_docs(documents: list[Document]) -> str:
     return "\n\n".join(document.page_content for document in documents)
 
 
-def get_llm(temperature: float | None = None) -> ChatOllama:
+def get_llm(temperature: float | None = None) -> BaseChatModel:
+    temp = settings.llm_temperature if temperature is None else temperature
+    if settings.llm_provider == "groq":
+        return ChatOpenAI(
+            model=settings.openai_model,
+            base_url=settings.openai_base_url,
+            api_key=settings.openai_api_key,
+            temperature=temp,
+            timeout=settings.openai_timeout,
+        )
     return ChatOllama(
         model=settings.ollama_model,
         base_url=settings.ollama_base_url,
-        temperature=settings.llm_temperature if temperature is None else temperature,
+        temperature=temp,
         num_ctx=settings.ollama_num_ctx,
     )
 

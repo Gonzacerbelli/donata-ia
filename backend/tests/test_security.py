@@ -31,7 +31,7 @@ async def test_health_reports_services(client):
     assert response.status_code == 200
     body = response.json()
     assert body["status"] in {"ok", "degraded"}
-    assert set(body["services"]) == {"mongo", "ollama"}
+    assert set(body["services"]) == {"mongo", "llm"}
 
 
 async def test_rate_limit_returns_429_with_retry_after(client):

@@ -1,4 +1,4 @@
-"""Chequeo end-to-end del asistente con Ollama real.
+"""Chequeo end-to-end del asistente contra el proveedor de LLM configurado.
 
 Corre contra la base de test (`MONGO_DB_TEST`, por defecto `donata_ia_test`) y la
 resetea al empezar, para no contaminar la base de demo.
@@ -23,8 +23,8 @@ from app.services import sales as sales_service
 from app.services.llm import agent, assistant, guardrails, rag
 
 ORDEN_DE_EJEMPLO = (
-    "quiero crear una orden para marta de avenida libertador 312, cordoba. "
-    "compro 7 soporte para plantas trípode, pago la mitad con seña y se envia por andreani. "
+    "quiero crear una orden para Marta de 7 soportes para plantas trípode, "
+    "pago la mitad con seña y el envío cuesta 500 pesos. "
     "el numero de telefono es 1165245400"
 )
 
@@ -90,6 +90,8 @@ async def _seed(db) -> None:
     clientes = await clients_repo.list_clients(db)
     if not any(c.name == "Cliente E2E" for c in clientes):
         await clients_repo.create_client(db, {"name": "Cliente E2E", "type": "mayorista"})
+    if not any(c.name == "Marta" for c in clientes):
+        await clients_repo.create_client(db, {"name": "Marta", "type": "minorista"})
 
 
 async def _assert_refs_exist(db, args: dict) -> None:
@@ -129,17 +131,15 @@ async def main() -> None:
     tool = next(t for t in tools if t.name == pending["tool"])
     problems = agent.validate_args(pending["tool"], agent.tool_schema(tool), pending["args"])
     assert not problems, f"argumentos inválidos: {problems}"
-    if pending["tool"] == "crear_cliente":
-        assert pending["args"]["nombre"].lower().startswith("marta"), pending["args"]
-        assert pending["args"].get("direccion"), "falta la dirección de entrega"
-        assert pending["args"].get("telefono"), "falta el teléfono"
-    elif pending["tool"] == "crear_venta":
-        assert pending["args"]["items"][0]["qty"] == 7, pending["args"]
-        assert pending["args"].get("pago_porcentaje") == 50, pending["args"]
-        assert pending["args"].get("notas"), "falta el detalle de envío en notas"
-        await _assert_refs_exist(db, pending["args"])
-    else:
+    if pending["tool"] != "crear_venta":
         raise AssertionError(f"acción inesperada: {pending['tool']}")
+    assert pending["args"]["items"][0]["qty"] == 7, pending["args"]
+    assert pending["args"].get("pago_porcentaje") == 50, pending["args"]
+    assert "notas" not in pending["args"], "el asistente no debe usar notas internas"
+    await _assert_refs_exist(db, pending["args"])
+    cliente = await clients_repo.get_client(db, pending["args"]["cliente_id"])
+    assert cliente is not None and cliente.name == "Marta", pending["args"]
+    print("Cliente resuelto por nombre al id real ✓")
     print("Argumentos válidos contra la firma real de la herramienta ✓")
 
     print("\n=== 4) Reposición de stock con precio ===")
@@ -163,7 +163,7 @@ async def main() -> None:
     print("Acción propuesta:", pending["tool"], "-", pending["summary"])
     print("Argumentos:", pending["args"])
 
-    print("\n=== 5) Streaming SSE con Ollama real ===")
+    print(f"\n=== 5) Streaming SSE con {settings.llm_provider} ===")
     assert not guardrails.is_off_topic(ORDEN_DE_EJEMPLO), "el pedido quedó fuera de tema"
     thread_3 = f"hilo-e2e-stream-{int(time.time() * 1000)}"
     await chat_history.create_thread(db, "e2e-check", thread_3)
@@ -186,7 +186,7 @@ async def main() -> None:
     final = events[-1][1]
     assert final["response"].strip(), "done sin respuesta"
     assert final["pending_action"] is not None, "done sin pending_action"
-    assert final["pending_action"]["tool"] in {"crear_cliente", "crear_venta"}
+    assert final["pending_action"]["tool"] == "crear_venta"
     pendings = [n for n, _ in events if n == "pending_action"]
     assert pendings == ["pending_action"], f"pending_action duplicado: {names}"
     assert names.index("pending_action") == len(names) - 2, (
@@ -195,7 +195,7 @@ async def main() -> None:
     print(f"Eventos: {names}")
     print(f"Tokens incrementales: {len(tokens)}")
     print(f"Acción propuesta: {final['pending_action']['tool']}")
-    print("Streaming verificado contra Ollama real ✓")
+    print(f"Streaming verificado contra {settings.llm_provider} ✓")
 
     print("\n=== 6) Consulta de órdenes: no propone acciones ni pide confirmación ===")
     clientes = await clients_repo.list_clients(db)
@@ -230,7 +230,7 @@ async def main() -> None:
     assert "proponer_accion" not in usadas, "la consulta llamó a proponer_accion"
     assert "consultar_saldo_cliente" in usadas, usadas
     assert "e2e" in result["response"].lower(), "no respondió sobre el cliente pedido"
-    reportado = result["response"].replace(".", "").replace(",", "").replace(" ", "")
+    reportado = "".join(ch for ch in result["response"] if ch.isdigit())
     assert str(deuda_esperada) in reportado, (
         f"debe reportar {deuda_esperada} (misma regla que el UI), respondió: {result['response']}"
     )

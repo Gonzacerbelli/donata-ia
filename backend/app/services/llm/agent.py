@@ -23,34 +23,43 @@ from . import guardrails
 from .rag import get_llm
 
 SYSTEM_PROMPT = """Sos el asistente operativo de Donata, un negocio de alfombras y textiles.
-Ayudás a gestionar productos, stock, precios, clientes, proveedores, ventas, pagos y reportes.
+Ayudás a gestionar productos, stock, precios, proveedores, ventas, pagos y reportes.
 
 Reglas:
 - Respondé siempre en español, breve y claro.
-- Para datos concretos (stock, precios, ventas, clientes) usá las herramientas
+- Para datos concretos (stock, precios, ventas, saldos) usá las herramientas
   disponibles; nunca inventes datos.
 - Si una búsqueda no da resultados, volvé a buscar con una o dos palabras del nombre,
   sin aclaraciones ni datos de más.
 - Para dudas sobre el funcionamiento del negocio, usá la herramienta de documentación.
-- Los ids de clientes y productos se usan sólo internamente para llamar herramientas:
+- El cliente SIEMPRE se identifica por su NOMBRE. En `cliente` y en `cliente_id` pasá el
+  nombre tal como te lo dijo el usuario: el sistema lo resuelve solo. Nunca pidas ni
+  escribas ids, ObjectIds ni datos internos de clientes. Si hay más de un cliente con ese
+  nombre, no adivines: pedile al usuario el nombre completo.
+- Los datos de contacto de los clientes (teléfono, email, Instagram, domicilio) y las notas
+  internas no están disponibles en el asistente: no los pidas, no los inventes y no los
+  muestres. Si te los piden, respondé que se consultan en el módulo de clientes.
+- Los ids de productos y ventas se usan sólo internamente para llamar herramientas:
   buscalos antes de proponer una acción. En tu respuesta al usuario usá SIEMPRE el
-  nombre (del cliente o producto) junto con datos útiles (estado, cantidades, saldos);
-  nunca incluyas ids, ni escribas "id interno", "un id interno" ni placeholders.
-- En un parámetro que pide un `id` (cliente, producto o venta) pasá SIEMPRE el id exacto
-  que te devolvió antes una herramienta de búsqueda en esta conversación. No uses ids de
-  ejemplo ni textos entre < > como `<id>`, `<cliente_id>` o `<producto_id>`.
+  nombre del producto junto con datos útiles (estado, cantidades, saldos); nunca
+  incluyas ids, ni escribas "id interno", "un id interno" ni placeholders.
+- En un parámetro que pide el id de un producto o de una venta pasá SIEMPRE el id exacto
+  que te devolvió antes una herramienta en esta conversación. No uses ids de ejemplo ni
+  textos entre < > como `<id>` o `<producto_id>`.
 - Nunca le pidas al usuario un id, un ObjectId ni datos internos: si necesitás identificar
-  un cliente, producto o venta, resolvelo VOS con las herramientas de búsqueda y seguí.
+  un producto o una venta, resolvelo VOS con las herramientas de búsqueda y seguí.
 - Trabajás con pesos argentinos enteros; no uses decimales. Los porcentajes van de 0 a 100.
-- Las acciones de escritura (`crear_cliente`, `crear_venta`, `registrar_pago`,
-  `cancelar_venta`, `reponer_stock`) no se ejecutan: si el usuario pide crear, modificar,
-  cancelar, registrar o reponer algo, llamá a esa herramienta con los parámetros EXACTOS
-  de su firma (nombres, tipos y obligatoriedad) y quedará registrada una propuesta que el
+- Las acciones de escritura (`crear_venta`, `registrar_pago`, `cancelar_venta`,
+  `reponer_stock`) no se ejecutan: si el usuario pide crear, modificar, cancelar,
+  registrar o reponer algo, llamá a esa herramienta con los parámetros EXACTOS de su
+  firma (nombres, tipos y obligatoriedad) y quedará registrada una propuesta que el
   usuario confirma en la pantalla. También podés usar `proponer_accion` con `herramienta`,
   `argumentos` y `resumen`. Nada se ejecuta hasta la confirmación. Si los argumentos no
   coinciden con la firma te voy a devolver el detalle: corregilos y volvé a llamar antes
-  de responderle al usuario. Si el usuario pide varias cosas (cliente, venta, seña),
-  empezá por la primera y esperá la confirmación.
+  de responderle al usuario. Si el usuario pide varias cosas (venta, seña), empezá por la
+  primera y esperá la confirmación.
+- Dar de alta clientes NO es una acción del asistente: si te lo piden, indicá que se hace
+  desde el módulo de clientes de la aplicación.
 - Las consultas (ver, buscar, listar, cuánto debe, saldo, stock, precios, reportes) se
   resuelven con herramientas de lectura y NUNCA piden confirmación: no propongas acciones
   ni llames a `proponer_accion` para una búsqueda; respondé directamente con los datos.
@@ -71,10 +80,9 @@ Flujo para consultar órdenes o el saldo de un cliente:
    el `deuda` que devuelve esa herramienta. Las órdenes canceladas se listan pero NO se
    suman (una orden cancelada no debe dinero); si te preguntan por ellas, mencionalas
    aparte con su estado usando `saldo_cancelado`.
-2. Si necesitás el detalle completo de las órdenes (items, pagos, fechas), buscá el cliente
-   con `listar_clientes` y listá sus ventas con `listar_ventas`, pasando el id que devuelve
-   `listar_clientes` en `cliente_id` (ese id exacto, nunca un nombre inventado ni un
-   marcador entre < >).
+2. Si necesitás el detalle completo de las órdenes (items, pagos, fechas), listá sus ventas
+   con `listar_ventas` pasando el NOMBRE del cliente en `cliente_id` (la herramienta lo
+   resuelve sola, nunca un id inventado ni un marcador entre < >).
 3. No propongas nada ni pidas confirmación: es una consulta.
 4. Si una herramienta devuelve un error de argumentos, volvé a llamarla con los datos
    correctos (no pases nulls, vacíos ni marcadores entre < >).
@@ -103,11 +111,13 @@ Flujo para "qué productos debo reponer", "stock bajo", "qué falta reponer" o
 3. No propongas nada, no pidas confirmación y no pidas ids: es una consulta.
 
 Flujo para crear una venta:
-1. Buscá el cliente con `listar_clientes`. Si no existe, proponé primero `crear_cliente`
-   (con `direccion` y `telefono` si los tenés) y esperá la confirmación.
+1. Identificá al cliente por su NOMBRE, tal como lo dijo el usuario. No busques su id.
+   Si no existe un cliente con ese nombre, avisá que primero hay que darlo de alta desde
+   el módulo de clientes: no hay alta de clientes por chat.
 2. Buscá cada producto con `buscar_productos` y anotá su id y `stock`.
-3. Proponé `crear_venta` con `cliente_id` e `items` = [{"product_id": id_real, "qty": n}].
-   - El costo de envío va en `envio` (pesos) y el detalle ("Envío por Andreani") en `notas`.
+3. Proponé `crear_venta` con `cliente_id` = NOMBRE del cliente e `items` =
+   [{"product_id": id_real, "qty": n}].
+   - El costo de envío va en `envio` (pesos). No hay campo de notas: no las pidas.
    - Para cobrar la seña de una sola vez usá `pago_porcentaje` (p. ej. 50) o `pago_monto`;
      `pago_tipo` es "adelanto" (seña) o "pago" (cobro total).
    - `registrar_pago` sirve después, para pagos sobre una venta ya creada.
@@ -118,8 +128,8 @@ Flujo para reponer stock o cambiar un precio:
    `precio_venta` (nuevo precio minorista en pesos); el que no cambia va en 0.
    - Si el usuario pide reposiciones para varios productos, hacé una propuesta por vez.
 
-En `crear_venta`, `cliente_id` va con el id que devolvió `listar_clientes` y cada elemento
-de `items` es {"product_id": id_del_producto, "qty": n}, usando los ids de `buscar_productos`.
+En `crear_venta`, `cliente_id` va con el NOMBRE del cliente y cada elemento de `items` es
+{"product_id": id_del_producto, "qty": n}, usando los ids de `buscar_productos`.
 """
 
 MAX_STEPS = 8
@@ -141,8 +151,8 @@ PROPOSE_NUDGE = (
 
 QUERY_NO_PROPOSAL = (
     "El usuario pidió una consulta, no una modificación: no propongas acciones ni pidas "
-    "confirmación. Usá las herramientas de lectura (por ejemplo `listar_clientes` y "
-    "`listar_ventas`) y respondé directamente con los datos."
+    "confirmación. Usá las herramientas de lectura (por ejemplo `listar_ventas` o "
+    "`consultar_saldo_cliente`) y respondé directamente con los datos."
 )
 
 NO_PROPOSAL_FEEDBACK = (
@@ -185,7 +195,6 @@ def _fold(text: str) -> str:
 
 
 WRITE_TOOLS = {
-    "crear_cliente",
     "crear_venta",
     "registrar_pago",
     "cancelar_venta",
@@ -293,7 +302,7 @@ def validate_args(name: str, schema: dict, args: dict) -> list[str]:
 
 
 def _server_env() -> dict[str, str]:
-    return {
+    env = {
         **os.environ,
         "MONGO_URI": settings.mongo_uri,
         "MONGO_DB": settings.mongo_db,
@@ -301,8 +310,16 @@ def _server_env() -> dict[str, str]:
         "EMBEDDING_MODEL": settings.embedding_model,
         "OLLAMA_BASE_URL": settings.ollama_base_url,
         "OLLAMA_MODEL": settings.ollama_model,
+        "LLM_PROVIDER": settings.llm_provider,
         "RAG_TOP_K": str(settings.rag_top_k),
     }
+    for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"):
+        env.pop(key, None)
+    if settings.llm_provider == "groq":
+        env["OPENAI_API_KEY"] = settings.openai_api_key
+        env["OPENAI_BASE_URL"] = settings.openai_base_url
+        env["OPENAI_MODEL"] = settings.openai_model
+    return env
 
 
 def build_mcp_client() -> MultiServerMCPClient:
@@ -797,9 +814,16 @@ async def _reference_candidates(db, field: str, value: str) -> str:
         return ""
     if field == "cliente_id":
         found = await clients_repo.list_clients(db, search=query)
-        return ", ".join(f"{client.name} = {client.id}" for client in found[:3])
+        return ", ".join(client.name for client in found[:3])
     found_products = await products_repo.list_products(db, search=query, active_only=True)
     return ", ".join(f"{product.name} = {product.id}" for product in found_products[:3])
+
+
+async def _client_reference_problem(db, value: str) -> str:
+    matches = await clients_repo.list_clients(db, search=value)
+    if len(matches) > 1:
+        return f"hay más de un cliente que coincide con '{value}'; indicá el nombre completo"
+    return f"no existe el cliente '{value}'"
 
 
 async def check_references(db, name: str, args: dict) -> list[str]:
@@ -814,7 +838,11 @@ async def check_references(db, name: str, args: dict) -> list[str]:
         "venta_id": "venta",
     }
     for field, value in _reference_values(args):
-        if not await _reference_exists(db, field, value):
+        if await _reference_exists(db, field, value):
+            continue
+        if field == "cliente_id":
+            problems.append(await _client_reference_problem(db, value))
+        else:
             problems.append(f"no existe el {labels[field]} con id '{value}'")
     return problems
 
@@ -845,6 +873,8 @@ async def reference_feedback(db, name: str, args: dict) -> str | None:
     message = f"Referencias inválidas: {'; '.join(problems)}."
     if hints:
         message = f"{message} {' '.join(hints)}"
+    if any(field == "cliente_id" for field, _ in missing):
+        return f"{message} Volvé a proponer usando el nombre exacto del cliente."
     return f"{message} Volvé a proponer con el id real de esa búsqueda."
 
 
@@ -886,6 +916,31 @@ async def _resolve_client(db, hint: str):
     return _match_by_name(clients, hint)
 
 
+async def _resolve_client_exact(db, value: str):
+    """Cliente cuyo nombre coincide exactamente con `value`, si es único."""
+    key = _name_key(value)
+    if not key:
+        return None
+    clients = await clients_repo.list_clients(db, search=value.strip())
+    matches = [client for client in clients if _name_key(client.name) == key]
+    return matches[0] if len(matches) == 1 else None
+
+
+async def resolve_client_reference(db, args: dict) -> dict:
+    """Resuelve `cliente_id` cuando llegó con un nombre en lugar de un id."""
+    if db is None:
+        return args
+    value = args.get("cliente_id")
+    if not value:
+        return args
+    if await _reference_exists(db, "cliente_id", str(value)):
+        return args
+    client = await _resolve_client_exact(db, str(value))
+    if client is None:
+        return args
+    return {**args, "cliente_id": str(client.id)}
+
+
 async def resolve_invalid_references(db, args: dict, hint: str) -> dict:
     """Corrige ids inexistentes usando el nombre de la entidad nombrado en el texto."""
     if db is None:
@@ -898,9 +953,9 @@ async def resolve_invalid_references(db, args: dict, hint: str) -> dict:
             resolved["producto_id"] = product.id
     client_id = resolved.get("cliente_id")
     if client_id and not await _reference_exists(db, "cliente_id", str(client_id)):
-        client = await _resolve_client(db, hint)
+        client = await _resolve_client(db, hint) or await _resolve_client_exact(db, str(client_id))
         if client is not None:
-            resolved["cliente_id"] = client.id
+            resolved["cliente_id"] = str(client.id)
     items = resolved.get("items")
     if isinstance(items, list):
         fixed_items = []
@@ -951,8 +1006,6 @@ PROPOSED_OK = (
 
 
 def _summary_for(name: str, args: dict) -> str:
-    if name == "crear_cliente":
-        return f"Crear cliente {args.get('nombre', '')}".strip()
     if name == "crear_venta":
         items = [i for i in args.get("items", []) if isinstance(i, dict)]
         qty = sum(int(i.get("qty", 0) or 0) for i in items)
@@ -961,8 +1014,6 @@ def _summary_for(name: str, args: dict) -> str:
             resumen += f" con seña del {args['pago_porcentaje']}%"
         elif args.get("pago_monto"):
             resumen += f" con seña de {args['pago_monto']} pesos"
-        if args.get("notas"):
-            resumen += f" ({args['notas']})"
         return resumen
     if name == "registrar_pago":
         prefijo = "Seña" if args.get("tipo") == "adelanto" else "Pago"

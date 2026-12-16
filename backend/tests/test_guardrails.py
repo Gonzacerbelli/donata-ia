@@ -219,3 +219,65 @@ def test_sanitize_answer_conserva_json_que_no_es_tool_call():
 
     raw = 'Mirá el resumen:\n```json\n{"total": 5000}\n```'
     assert '"total"' in sanitize_answer(raw)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "mi teléfono es 11-5555-4444",
+        "llamame al +54 9 11 5555-4444",
+        "mi teléfono es 1165245400",
+        "mi mail es juan.perez@gmail.com",
+        "mi instagram es @casaestilo",
+        "vivo en Avenida Libertador 312, Córdoba",
+        "el DNI es 30123456",
+        "CUIT 20-12345678-9",
+    ],
+)
+def test_redact_pii_enmascara_datos_de_contacto(text: str):
+    from app.services.llm.guardrails import REDACTED_PLACEHOLDER, redact_pii
+
+    clean = redact_pii(text)
+    assert REDACTED_PLACEHOLDER in clean
+    for leaked in (
+        "1165245400",
+        "5555-4444",
+        "juan.perez@gmail.com",
+        "@casaestilo",
+        "Libertador",
+        "30123456",
+        "12345678",
+    ):
+        assert leaked not in clean
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Cargale a Casa & Estilo 2 tapiz Sumatra a 45000 cada uno",
+        "pasame el saldo de Camila Duarte",
+        "reponer 10 unidades del tapiz 100x70",
+        "el total es 45000 pesos",
+        "presupuesto 1200000",
+        "ventas del 30/10/2026",
+        "cargale a Marta 2 tapices a 45000",
+    ],
+)
+def test_redact_pii_conserva_nombres_montos_y_fechas(text: str):
+    from app.services.llm.guardrails import redact_pii
+
+    assert redact_pii(text) == text
+
+
+def test_redact_pii_es_idempotente():
+    from app.services.llm.guardrails import redact_pii
+
+    once = redact_pii("mi mail es juan.perez@gmail.com y mi teléfono 1165245400")
+    assert redact_pii(once) == once
+
+
+def test_redact_pii_tolera_vacio():
+    from app.services.llm.guardrails import redact_pii
+
+    assert redact_pii("") == ""
+    assert redact_pii(None) is None

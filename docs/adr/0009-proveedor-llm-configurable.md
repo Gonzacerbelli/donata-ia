@@ -43,6 +43,12 @@ es una variable de entorno; los tests pueden fijar el proveedor.
 comportamiento del tool-calling difiere entre modelos y hay que verificarlo por proveedor; la rama
 `cloud/main` documenta el modo cloud, pero el código soporta ambos.
 
+**Compatibilidad de dependencias.** Agregar `langchain-openai` a un stack anclado en
+`langchain-core` 0.3 hace que pip resuelva `langchain-mcp-adapters` 0.2+, que requiere
+`langchain-core` 1.x y rompe el import de `langchain_mcp_adapters`. Por eso las dos se anclan a la
+línea probada: `langchain-openai>=0.2,<0.4` y `langchain-mcp-adapters>=0.1.10,<0.2`. Subir a
+`langchain` 1.x es una migración aparte, no parte de este cambio.
+
 **Impacto en el código:** `config.py`, `services/llm/rag.py` (`get_llm`),
 `services/llm/agent.py` (`_server_env`), `main.py` (health), `requirements.txt`, `.env.example`,
 `.env` de cada entorno.
